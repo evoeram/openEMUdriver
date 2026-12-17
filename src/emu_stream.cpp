@@ -7,7 +7,6 @@
 // WinUsb_ReadIsochPipe) — one packet per USB frame, deterministic 1 ms grid.
 #include "emu_stream.h"
 #include <string.h>
-#include <stdio.h>
 #include <timeapi.h>
 #include <malloc.h>
 
@@ -63,6 +62,20 @@ bool EmuStream::start(EmuDevice* dev, const Config& cfg) {
     }
 
     m_stopEvt = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    m_initEvt[0] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    m_initEvt[1] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    m_goEvt = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!m_stopEvt || !m_initEvt[0] || !m_initEvt[1] || !m_goEvt) {
+        if (m_goEvt) CloseHandle(m_goEvt);
+        if (m_initEvt[1]) CloseHandle(m_initEvt[1]);
+        if (m_initEvt[0]) CloseHandle(m_initEvt[0]);
+        if (m_stopEvt) CloseHandle(m_stopEvt);
+        m_goEvt = nullptr;
+        m_initEvt[0] = m_initEvt[1] = nullptr;
+        m_stopEvt = nullptr;
+        return false;
+    }
+    m_initOk[0] = m_initOk[1] = 0;
     m_run = true;
 
     int periods = m_xferCount + 2;
@@ -75,14 +88,34 @@ bool EmuStream::start(EmuDevice* dev, const Config& cfg) {
 
     timeBeginPeriod(1);
 
-    if (cfg.outChannels) {
+    bool startOk = true;
+    if (startOk && cfg.outChannels) {
         m_threads[0] = CreateThread(nullptr, 0, outThreadTrampoline, this, 0, nullptr);
-        SetThreadPriority(m_threads[0], THREAD_PRIORITY_TIME_CRITICAL);
+        if (!m_threads[0]) {
+            startOk = false;
+        } else {
+            SetThreadPriority(m_threads[0], THREAD_PRIORITY_TIME_CRITICAL);
+            if (WaitForSingleObject(m_initEvt[0], 5000) != WAIT_OBJECT_0 || !m_initOk[0])
+                startOk = false;
+        }
     }
-    if (cfg.inChannels) {
+    if (startOk && cfg.inChannels) {
         m_threads[1] = CreateThread(nullptr, 0, inThreadTrampoline, this, 0, nullptr);
-        SetThreadPriority(m_threads[1], THREAD_PRIORITY_TIME_CRITICAL);
+        if (!m_threads[1]) {
+            startOk = false;
+        } else {
+            SetThreadPriority(m_threads[1], THREAD_PRIORITY_TIME_CRITICAL);
+            if (WaitForSingleObject(m_initEvt[1], 5000) != WAIT_OBJECT_0 || !m_initOk[1])
+                startOk = false;
+        }
     }
+    if (!startOk) {
+        m_run = false;
+        SetEvent(m_goEvt);
+        stop();
+        return false;
+    }
+    SetEvent(m_goEvt);
     // NOTE: the feedback thread is disabled in v1 — concurrent iso reads on the
     // feedback pipe of the same interface corrupt the OUT pipe scheduling
     // (every transfer completes with ERROR_INVALID_PARAMETER). The engine
@@ -99,6 +132,7 @@ void EmuStream::stop() {
     if (!m_run && !m_stopEvt) return;
     m_run = false;
     if (m_stopEvt) SetEvent(m_stopEvt);
+    if (m_goEvt) SetEvent(m_goEvt);
     for (HANDLE t : m_threads) {
         if (!t) continue;
         WaitForSingleObject(t, 3000);
@@ -119,6 +153,10 @@ void EmuStream::stop() {
         m_ringRd[d] = m_ringWr[d] = 0;
     }
     if (m_stopEvt) { CloseHandle(m_stopEvt); m_stopEvt = nullptr; }
+    for (HANDLE& h : m_initEvt) {
+        if (h) { CloseHandle(h); h = nullptr; }
+    }
+    if (m_goEvt) { CloseHandle(m_goEvt); m_goEvt = nullptr; }
     timeEndPeriod(1);
 }
 
@@ -189,7 +227,11 @@ DWORD EmuStream::outThread() {
     int bpfF = ch * usbBytesPerSample();
     int iface = m_dev->m_asIface[0];
     WINUSB_INTERFACE_HANDLE ifh = m_dev->ifaceHandle((uint8_t)iface);
-    if (ifh == nullptr || m_dev->m_isoPipe[0] == 0) return 1;
+    auto initResult = [this](bool ok) {
+        m_initOk[0] = ok ? 1 : 0;
+        if (m_initEvt[0]) SetEvent(m_initEvt[0]);
+    };
+    if (ifh == nullptr || m_dev->m_isoPipe[0] == 0) { initResult(false); return 1; }
 
     double nominal = (double)m_cfg.rate / 1000.0;
     m_framesOutPerMs = (uint32_t)nominal;
@@ -209,18 +251,54 @@ DWORD EmuStream::outThread() {
     // IMPORTANT: select the alt setting BEFORE registering the isoch buffer —
     // the registration binds to the pipe of the current alternate setting, and
     // alt 0 is zero-bandwidth (no pipe at all).
+    UCHAR registeredPipeId = 0;
     {
         uint8_t alt = 0;
         const StreamFormat* fs = m_dev->formats(0);
         for (int i = 0; i < m_dev->formatCount(0); i++)
             if (fs[i].rate == m_cfg.rate && (int)fs[i].channels == ch) { alt = fs[i].altSetting; break; }
-        WinUsb_SetCurrentAlternateSetting(ifh, alt);
+        BOOL setAlt = WinUsb_SetCurrentAlternateSetting(ifh, alt);
+        UCHAR currentAlt = 0xEE;
+        BOOL gotAlt = WinUsb_GetCurrentAlternateSetting(ifh, &currentAlt);
+        if (!setAlt || !gotAlt || currentAlt != alt) {
+            initResult(false);
+            return 3;
+        }
         m_outAlt = alt;
     }
-    if (!WinUsb_RegisterIsochBuffer(ifh, m_dev->m_isoPipe[0], m_isoBuf[0],
+    {
+        USB_INTERFACE_DESCRIPTOR d{};
+        BOOL q = WinUsb_QueryInterfaceSettings(ifh, m_outAlt, &d);
+        if (q) {
+            for (UCHAR p = 0; p < d.bNumEndpoints; p++) {
+                WINUSB_PIPE_INFORMATION_EX pi{};
+                BOOL pq = WinUsb_QueryPipeEx(ifh, m_outAlt, p, &pi);
+                if (pq && pi.PipeType == UsbdPipeTypeIsochronous &&
+                    pi.PipeId == m_dev->m_isoPipe[0] &&
+                    pi.MaximumPacketSize > 4) {
+                    registeredPipeId = pi.PipeId;
+                }
+            }
+        }
+        if (!registeredPipeId) {
+            WinUsb_SetCurrentAlternateSetting(ifh, 0);
+            m_outAlt = 0;
+            initResult(false);
+            return 4;
+        }
+    }
+    if (!WinUsb_RegisterIsochBuffer(ifh, registeredPipeId, m_isoBuf[0],
                                     m_isoBufBytes[0], &m_bufH[0])) {
-        m_run = false;
+        WinUsb_SetCurrentAlternateSetting(ifh, 0);
+        m_outAlt = 0;
+        initResult(false);
         return 2;
+    }
+    initResult(true);
+    if (m_goEvt) WaitForSingleObject(m_goEvt, INFINITE);
+    if (!m_run) {
+        if (m_outAlt) WinUsb_SetCurrentAlternateSetting(ifh, 0);
+        return 0;
     }
 
     // reserve the frame window
@@ -258,7 +336,10 @@ DWORD EmuStream::outThread() {
         if (!WinUsb_WriteIsochPipe(m_bufH[0], (ULONG)(i * maxSlot), (ULONG)bytes,
                                    &fno, &m_xfers[0][i].ov)) {
             DWORD e = GetLastError();
-            if (e != 997) { m_run = false; break; }
+            if (e != 997) {
+                m_run = false;
+                break;
+            }
         }
         fireFrames(frames);
     }
@@ -301,13 +382,16 @@ DWORD EmuStream::outThread() {
         if (!WinUsb_WriteIsochPipe(m_bufH[0], (ULONG)(i * maxSlot), (ULONG)bytes,
                                    &fno, &m_xfers[0][i].ov)) {
             DWORD e = GetLastError();
-            if (e != 997) break;
+            if (e != 997) {
+                m_run = false;
+                break;
+            }
         }
         fireFrames(frames);
     }
 
     m_run = false;
-    WinUsb_AbortPipe(ifh, m_dev->m_isoPipe[0]);
+    WinUsb_AbortPipe(ifh, registeredPipeId);
     if (m_outAlt) WinUsb_SetCurrentAlternateSetting(ifh, 0);
     return 0;
 }
@@ -321,47 +405,111 @@ DWORD EmuStream::inThread() {
     int bpfF = ch * usbBytesPerSample();
     int iface = m_dev->m_asIface[1];
     WINUSB_INTERFACE_HANDLE ifh = m_dev->ifaceHandle((uint8_t)iface);
-    if (ifh == nullptr || m_dev->m_isoPipe[1] == 0) return 1;
+    auto initResult = [this](bool ok) {
+        m_initOk[1] = ok ? 1 : 0;
+        if (m_initEvt[1]) SetEvent(m_initEvt[1]);
+    };
+    if (ifh == nullptr || m_dev->m_isoPipe[1] == 0) { initResult(false); return 1; }
 
-    double nominal = (double)m_cfg.rate / 1000.0;
-    int maxFramesMs = (int)nominal + 2;
-    int maxSlot = maxFramesMs * bpfF;
+    // alt setting first (see note in outThread), then register the buffer
+    UCHAR registeredPipeId = 0;
+    WINUSB_PIPE_INFORMATION_EX pipeInfo{};
+    {
+        uint8_t alt = 0;
+        const StreamFormat* fs = m_dev->formats(1);
+        for (int i = 0; i < m_dev->formatCount(1); i++)
+            if (fs[i].rate == m_cfg.rate && (int)fs[i].channels == ch) { alt = fs[i].altSetting; break; }
+        BOOL setAlt = WinUsb_SetCurrentAlternateSetting(ifh, alt);
+        UCHAR currentAlt = 0xEE;
+        BOOL gotAlt = WinUsb_GetCurrentAlternateSetting(ifh, &currentAlt);
+        if (!setAlt || !gotAlt || currentAlt != alt) {
+            initResult(false);
+            return 3;
+        }
+        m_inAlt = alt;
+    }
+    {
+        USB_INTERFACE_DESCRIPTOR d{};
+        BOOL q = WinUsb_QueryInterfaceSettings(ifh, m_inAlt, &d);
+        if (q) {
+            for (UCHAR p = 0; p < d.bNumEndpoints; p++) {
+                WINUSB_PIPE_INFORMATION_EX pi{};
+                BOOL pq = WinUsb_QueryPipeEx(ifh, m_inAlt, p, &pi);
+                if (pq && pi.PipeType == UsbdPipeTypeIsochronous &&
+                    pi.PipeId == m_dev->m_isoPipe[1] &&
+                    pi.MaximumPacketSize > 4) {
+                    registeredPipeId = pi.PipeId;
+                    pipeInfo = pi;
+                }
+            }
+        }
+        if (!registeredPipeId) {
+            WinUsb_SetCurrentAlternateSetting(ifh, 0);
+            m_inAlt = 0;
+            initResult(false);
+            return 4;
+        }
+    }
 
-    m_isoBufBytes[1] = maxSlot * m_xferCount;
+    // WinUSB requires a read transfer to cover whole service intervals:
+    // NumberOfPackets = 8 / Interval, and Length is exactly
+    // NumberOfPackets * MaximumBytesPerInterval. The original code submitted
+    // one short packet at a time, so WinUSB completed it immediately with zero
+    // bytes instead of delivering capture audio.
+    const int interval = pipeInfo.Interval ? (int)pipeInfo.Interval : 1;
+    const int packetsPerTransfer = (8 / interval) > 0 ? (8 / interval) : 1;
+    const int maxBytesPerInterval = pipeInfo.MaximumBytesPerInterval
+        ? (int)pipeInfo.MaximumBytesPerInterval
+        : (int)pipeInfo.MaximumPacketSize;
+    const int transferBytes = packetsPerTransfer * maxBytesPerInterval;
+
+    m_isoBufBytes[1] = transferBytes * m_xferCount;
     m_isoBuf[1] = (uint8_t*)_aligned_malloc(m_isoBufBytes[1], 64);
+    if (!m_isoBuf[1]) {
+        WinUsb_SetCurrentAlternateSetting(ifh, 0);
+        m_inAlt = 0;
+        initResult(false);
+        return 5;
+    }
     memset(m_isoBuf[1], 0, m_isoBufBytes[1]);
 
     m_xfers[1] = new Xfer[m_xferCount]{};
     for (int i = 0; i < m_xferCount; i++)
         m_xfers[1][i].ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
 
-    // alt setting first (see note in outThread), then register the buffer
-    {
-        uint8_t alt = 0;
-        const StreamFormat* fs = m_dev->formats(1);
-        for (int i = 0; i < m_dev->formatCount(1); i++)
-            if (fs[i].rate == m_cfg.rate && (int)fs[i].channels == ch) { alt = fs[i].altSetting; break; }
-        WinUsb_SetCurrentAlternateSetting(ifh, alt);
-        m_inAlt = alt;
-    }
-    if (!WinUsb_RegisterIsochBuffer(ifh, m_dev->m_isoPipe[1], m_isoBuf[1],
+    if (!WinUsb_RegisterIsochBuffer(ifh, registeredPipeId, m_isoBuf[1],
                                     m_isoBufBytes[1], &m_bufH[1])) {
+        WinUsb_SetCurrentAlternateSetting(ifh, 0);
+        m_inAlt = 0;
+        initResult(false);
         return 2;
     }
+    initResult(true);
+    if (m_goEvt) WaitForSingleObject(m_goEvt, INFINITE);
+    if (!m_run) {
+        if (m_inAlt) WinUsb_SetCurrentAlternateSetting(ifh, 0);
+        return 0;
+    }
 
-    USBD_ISO_PACKET_DESCRIPTOR* pkts = new USBD_ISO_PACKET_DESCRIPTOR[m_xferCount]{};
-
-    ULONG cur = 0; LARGE_INTEGER ts{};
-    WinUsb_GetCurrentFrameNumber(ifh, &cur, &ts);
-    ULONG next = cur + 8;
+    const int packetCount = m_xferCount * packetsPerTransfer;
+    USBD_ISO_PACKET_DESCRIPTOR* pkts = new USBD_ISO_PACKET_DESCRIPTOR[packetCount]{};
+    bool continueStream = false;
 
     for (int i = 0; i < m_xferCount; i++) {
-        ULONG fno = next++;
-        if (!WinUsb_ReadIsochPipe(m_bufH[1], (ULONG)(i * maxSlot), (ULONG)maxSlot,
-                                  &fno, 1, &pkts[i], &m_xfers[1][i].ov)) {
+        USBD_ISO_PACKET_DESCRIPTOR* slice = &pkts[i * packetsPerTransfer];
+        memset(slice, 0, (size_t)packetsPerTransfer * sizeof(*slice));
+        ResetEvent(m_xfers[1][i].ov.hEvent);
+        if (!WinUsb_ReadIsochPipeAsap(m_bufH[1], (ULONG)(i * transferBytes),
+                                      (ULONG)transferBytes, continueStream,
+                                      (ULONG)packetsPerTransfer, slice,
+                                      &m_xfers[1][i].ov)) {
             DWORD e = GetLastError();
-            if (e != 997) { m_run = false; break; }
+            if (e != 997) {
+                m_run = false;
+                break;
+            }
         }
+        continueStream = true;
     }
 
     HANDLE evts[16];
@@ -376,10 +524,31 @@ DWORD EmuStream::inThread() {
         int i = (int)(w - WAIT_OBJECT_0);
         ResetEvent(evts[i]);
 
-        int bytes = (int)pkts[i].Length;
-        if (bytes > 0) {
+        DWORD ignored = 0;
+        WinUsb_GetOverlappedResult(ifh, &m_xfers[1][i].ov, &ignored, FALSE);
+
+        USBD_ISO_PACKET_DESCRIPTOR* slice = &pkts[i * packetsPerTransfer];
+        for (int j = 0; j < packetsPerTransfer; j++) {
+            const USBD_ISO_PACKET_DESCRIPTOR& pkt = slice[j];
+            if (pkt.Status != 0 || pkt.Length == 0) continue;
+            ULONG offset = pkt.Offset;
+            if (offset < (ULONG)transferBytes) offset += (ULONG)(i * transferBytes);
+            if (offset > (ULONG)m_isoBufBytes[1] ||
+                pkt.Length > (ULONG)m_isoBufBytes[1] - offset) {
+                m_xruns++;
+                continue;
+            }
+            int bytes = (int)pkt.Length;
+            const uint8_t* src = m_isoBuf[1] + offset;
+            // CA0189 prefixes every capture packet at 176.4/192 kHz with a
+            // 4-byte timestamp/high-rate header. It is transport metadata, not
+            // PCM, and must be skipped before the 24-bit samples are packed.
+            if (m_cfg.rate >= 176400) {
+                if (bytes <= 4) continue;
+                src += 4;
+                bytes -= 4;
+            }
             int frames = bytes / bpfF;
-            const uint8_t* src = m_isoBuf[1] + (size_t)i * maxSlot;
             long cap = m_ringCap[1];
             long wr = m_ringWr[1];
             long freeF = cap - (wr - m_ringRd[1]);
@@ -394,18 +563,24 @@ DWORD EmuStream::inThread() {
                     memcpy(m_ring[1], src + (size_t)first * bpfF, (size_t)(frames - first) * bpfF);
                 m_ringWr[1] = wr + frames;
             }
+            if (!m_cfg.outChannels && frames > 0) fireFrames(frames);
         }
-        ULONG fno = next++;
-        if (!WinUsb_ReadIsochPipe(m_bufH[1], (ULONG)(i * maxSlot), (ULONG)maxSlot,
-                                  &fno, 1, &pkts[i], &m_xfers[1][i].ov)) {
+
+        memset(slice, 0, (size_t)packetsPerTransfer * sizeof(*slice));
+        if (!WinUsb_ReadIsochPipeAsap(m_bufH[1], (ULONG)(i * transferBytes),
+                                      (ULONG)transferBytes, TRUE,
+                                      (ULONG)packetsPerTransfer, slice,
+                                      &m_xfers[1][i].ov)) {
             DWORD e = GetLastError();
-            if (e != 997) break;
+            if (e != 997) {
+                m_run = false;
+                break;
+            }
         }
-        if (!m_cfg.outChannels && bytes > 0) fireFrames(bytes / bpfF);
     }
 
     m_run = false;
-    WinUsb_AbortPipe(ifh, m_dev->m_isoPipe[1]);
+    WinUsb_AbortPipe(ifh, registeredPipeId);
     if (m_inAlt) WinUsb_SetCurrentAlternateSetting(ifh, 0);
     delete[] pkts;
     return 0;

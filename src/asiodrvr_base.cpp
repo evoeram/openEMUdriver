@@ -7,6 +7,12 @@
 // {8325F4A7-2CB7-4D0A-9DE9-3BE30180DC51}
 static const IID kIID_IASIO =
     { 0x8325f4a7, 0x2cb7, 0x4d0a, { 0x9d, 0xe9, 0x3b, 0xe3, 0x01, 0x80, 0xdc, 0x51 } };
+// Many ASIO hosts (including NAudio and Adobe Audition) follow Steinberg's
+// older convention and pass the driver's registered CLSID as the requested
+// interface IID to CoCreateInstance(CLSID, ..., CLSID).  Other hosts use the
+// IASIO IID above.  Both conventions must return the same IASIO interface.
+static const IID kCLSID_OpenEmuAsio =
+    { 0xc3f1e7a8, 0x6b2d, 0x4c49, { 0x9a, 0x5e, 0x8d, 0x2f, 0x10, 0xb7, 0xc6, 0x04 } };
 
 AsioDriver::AsioDriver(LPUNKNOWN pUnk, HRESULT* phr)
     : CUnknown((TCHAR*)L"openEMUdriver", pUnk, phr) {}
@@ -15,7 +21,8 @@ AsioDriver::~AsioDriver() {}
 
 HRESULT AsioDriver::NonDelegatingQueryInterface(REFIID riid, void** ppvObject) {
     if (ppvObject == nullptr) return E_POINTER;
-    if (riid == kIID_IASIO) return GetInterface((IASIO*)this, ppvObject);
+    if (riid == kIID_IASIO || riid == kCLSID_OpenEmuAsio)
+        return GetInterface((IASIO*)this, ppvObject);
     return CUnknown::NonDelegatingQueryInterface(riid, ppvObject);
 }
 

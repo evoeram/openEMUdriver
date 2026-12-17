@@ -26,6 +26,7 @@ static int g_switches = 0;
 static LARGE_INTEGER g_qpf, g_t0, g_tlast;
 static double g_minDt = 1e9, g_maxDt = 0, g_sumDt = 0;
 static double g_rmsOut = 0;
+static bool g_silent = false;
 
 static void onBufferSwitch(long index, ASIOBool) {
     LARGE_INTEGER now;
@@ -40,9 +41,11 @@ static void onBufferSwitch(long index, ASIOBool) {
     if (g_switches == 0) g_t0 = now;
     g_switches++;
 
-    // generate a soft test tone on output channel 0 (and mirror to 1)
+    // Generate a soft test tone on output channel 0 (and mirror to 1).
+    // OED_SILENT leaves the zero-initialized buffers untouched for diagnostics
+    // that should not make noise through connected monitors.
     static double phase = 0.0;
-    if (g_outRegistered > 0) {
+    if (g_outRegistered > 0 && !g_silent) {
         int32_t* L = (int32_t*)g_bi[0].buffers[index];
         int32_t* R = (int32_t*)g_bi[1].buffers[index];
         for (long i = 0; i < g_bufSize; i++) {
@@ -71,6 +74,7 @@ static ASIOTime* onBufferSwitchTime(ASIOTime*, long index, ASIOBool) {
 }
 
 int main(int argc, char** argv) {
+    g_silent = getenv("OED_SILENT") != NULL;
     const char* dllPath = argc > 1 ? argv[1] : "bin\\openEMUdriver.asio";
     printf("asio-host-test: loading %s\n", dllPath);
     HMODULE dll = LoadLibraryA(dllPath);
@@ -124,8 +128,11 @@ int main(int argc, char** argv) {
     // activate: 2 out (inputs disabled for the cadence experiment)
     long n = 0;
     int onlyOut = getenv("OED_OUT_ONLY") != NULL;
-    for (long c = 0; c < 2 && c < g_outCh; c++) {
-        g_bi[n].isInput = ASIOFalse; g_bi[n].channelNum = c; n++;
+    int onlyIn = getenv("OED_IN_ONLY") != NULL;
+    if (!onlyIn) {
+        for (long c = 0; c < 2 && c < g_outCh; c++) {
+            g_bi[n].isInput = ASIOFalse; g_bi[n].channelNum = c; n++;
+        }
     }
     g_outRegistered = n;
     if (!onlyOut)
@@ -146,8 +153,10 @@ int main(int argc, char** argv) {
     QueryPerformanceFrequency(&g_qpf);
     hr = g_driver->start();
     if (hr != ASE_OK) { printf("start hr=%ld\n", hr); return 4; }
-    printf("streaming for 2 seconds... (440 Hz tone on OUT L/R — listen!)\n");
-    Sleep(2000);
+    int seconds = getenv("OED_SECONDS") ? atoi(getenv("OED_SECONDS")) : 2;
+    if (seconds < 1) seconds = 1;
+    printf("streaming for %d seconds... (440 Hz tone on OUT L/R — listen!)\n", seconds);
+    Sleep((DWORD)seconds * 1000u);
     g_driver->stop();
     printf("stopped. switches=%d avg=%.3fms min=%.3fms max=%.3fms (target %.3fms)\n",
            g_switches, g_sumDt / (g_switches > 1 ? g_switches - 1 : 1),

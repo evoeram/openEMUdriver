@@ -79,6 +79,12 @@ private:
     Config     m_cfg{};
     bool       m_run = false;
     HANDLE     m_stopEvt = nullptr;
+    // Isochronous setup is serialized by start(): OUT initializes and signals
+    // first, then IN initializes. Neither thread submits I/O until both have
+    // switched their alternate setting and registered a valid buffer.
+    HANDLE     m_initEvt[2] {nullptr, nullptr};
+    HANDLE     m_goEvt = nullptr;
+    volatile LONG m_initOk[2] {0, 0};
 
     // computed per rate
     int      m_bytesPerFrame = 0;   // usb bytes per stereo/sample frame (all ch)

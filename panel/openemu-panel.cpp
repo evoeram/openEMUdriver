@@ -44,16 +44,22 @@ static void setControlsFromDevice(HWND h) {
         int idx = (int)ComboBox_AddString(g_hRate, buf);
         ComboBox_SetItemData(g_hRate, idx, fs[i].rate);
     }
-    // current digital rate as best guess
+    // Show the device's current clock rate.  getClockRate is the UAC1
+    // Clock Source control; digital-input rate discovery is only a fallback
+    // and is not implemented by every firmware revision.
+    uint32_t currentRate = 0;
+    bool haveRate = g_dev.getClockRate(currentRate) && currentRate != 0;
     uint32_t digRate = 0;
     bool digOk = g_dev.getDigRate(digRate);
+    if (!haveRate && digOk) currentRate = digRate;
     uint8_t cs = 0;
     g_dev.getClockSource(cs);
-    if (digOk) {
+    if (currentRate) {
         for (int i = 0; i < ComboBox_GetCount(g_hRate); i++) {
-            if ((uint32_t)ComboBox_GetItemData(g_hRate, i) == digRate) { sel = i; break; }
+            if ((uint32_t)ComboBox_GetItemData(g_hRate, i) == currentRate) { sel = i; break; }
         }
     }
+    if (sel < 0 && ComboBox_GetCount(g_hRate) > 0) sel = 0;
     if (sel >= 0) ComboBox_SetCurSel(g_hRate, sel);
 
     ComboBox_ResetContent(g_hClock);
@@ -139,13 +145,13 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                  110, 106, 160, 200, h, (HMENU)IDC_SPDIF, nullptr, nullptr);
         g_hSl = CreateWindowA("BUTTON", "Soft limit", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                               12, 140, 160, 22, h, (HMENU)IDC_SOFTLIMIT, nullptr, nullptr);
-        g_hDig = CreateWindowA("STATIC", "Digital input: —", WS_CHILD | WS_VISIBLE,
-                               12, 172, 460, 20, h, (HMENU)IDC_DIGSTAT, nullptr, nullptr);
+        g_hDig = CreateWindowA("STATIC", "Digital input: -", WS_CHILD | WS_VISIBLE,
+                               12, 172, 520, 20, h, (HMENU)IDC_DIGSTAT, nullptr, nullptr);
         g_hStat = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE,
-                                12, 200, 460, 40, h, (HMENU)IDC_STATUS, nullptr, nullptr);
+                                12, 200, 520, 40, h, (HMENU)IDC_STATUS, nullptr, nullptr);
         CreateWindowA("STATIC",
-            "openEMUdriver — direct WinUSB control of E-MU 0202/0404/Tracker Pre USB",
-            WS_CHILD | WS_VISIBLE, 12, 240, 460, 20, h, nullptr, nullptr, nullptr);
+            "openEMUdriver - direct WinUSB control of E-MU 0202/0404/Tracker Pre USB",
+            WS_CHILD | WS_VISIBLE, 12, 240, 520, 20, h, nullptr, nullptr, nullptr);
         (void)hDev;
         refreshDevices(h);
         return 0;
@@ -216,9 +222,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int) {
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = "openEMUPanel";
     RegisterClassA(&wc);
-    HWND h = CreateWindowA("openEMUPanel", "openEMU Panel — E-MU USB Audio",
+    HWND h = CreateWindowA("openEMUPanel", "openEMU Panel - E-MU USB Audio",
                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, 500, 310,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 560, 310,
                            nullptr, nullptr, hi, nullptr);
     ShowWindow(h, SW_SHOW);
     SetTimer(h, 1, 1000, nullptr);
